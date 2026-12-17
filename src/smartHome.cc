@@ -159,11 +159,15 @@ bool fanIsKicking = false;
 unsigned long fanKickStartTime = 0;
 int fanTargetSpeed = 0;
 
+// Non-blocking self-healing reconnect timers
+unsigned long lastWifiRetry = 0;
+unsigned long lastMqttRetry = 0;
+const unsigned long WIFI_RETRY_INTERVAL = 30000; // Retry WiFi every 30s
+const unsigned long MQTT_RETRY_INTERVAL = 10000; // Retry MQTT every 10s
+
 void updateLcdWebserver();
 void setupWebHandlers();
 bool connectWiFi(int timeoutSec);
-void handleWiFiFailure();
-void handleMqttFailure();
 void reconnect();
 void count();
 void updateLCD();
@@ -338,14 +342,12 @@ void setup() {
   mylcd.backlight();
 
 #ifdef RFID
-  #ifdef RFID
   Wire.beginTransmission(0x28);
   if (Wire.endTransmission() == 0) {
     mfrc522.PCD_Init();
   } else {
     Serial.println("RFID module not found. Skipping initialization.");
   }
-#endif
 #endif
 
 #ifdef dht11PIN
@@ -449,7 +451,11 @@ void setup() {
     mylcd.setCursor(0, 0); mylcd.print("Connecting WiFi");
     
     if (!connectWiFi(10)) {
-      handleWiFiFailure();
+      mylcd.clear();
+      mylcd.setCursor(0, 0); mylcd.print("WiFi Unavailable");
+      mylcd.setCursor(0, 1); mylcd.print("Local Mode On");
+      delay(1500);
+      lastWifiRetry = millis();
     } else {
       WiFi.setSleep(WIFI_PS_NONE);
       displayBootIpAddress();
@@ -468,7 +474,6 @@ void setup() {
     
     client.setBufferSize(1024);    
     client.setKeepAlive(60);       
-    // Removed client.setSocketTimeout(2) to prevent overly strict connection aborts
   }
 
   char mqttnamespace[100]; 
@@ -496,17 +501,18 @@ void setup() {
   sprintf(client_rfid, "%s/rfid", mqttnamespace);
   sprintf(client_message, "%s/out/message", mqttnamespace);
 
-  if (!offlineMode && !isConfigMode) {
-    int attempts = 0;
+  if (!offlineMode && !isConfigMode && WiFi.status() == WL_CONNECTED) {
     mylcd.clear();
     mylcd.setCursor(0, 0); mylcd.print("Attempting MQTT");
     mylcd.setCursor(0, 1); mylcd.print("connection...");
-    while (!client.connected() && attempts < 2) { 
-      reconnect();
-      delay(100); 
-      attempts++;
+    reconnect();
+    if (!client.connected()) {
+      mylcd.clear();
+      mylcd.setCursor(0, 0); mylcd.print("MQTT Unavailable");
+      mylcd.setCursor(0, 1); mylcd.print("Retrying in bg");
+      delay(1000);
+      lastMqttRetry = millis();
     }
-    if (!client.connected()) handleMqttFailure();
   }
   delay(100);
   if (!isConfigMode) updateLCD();
@@ -549,65 +555,64 @@ void loop() {
     return;
   }
   
-  if (!offlineMode && !isConfigMode && WiFi.status() != WL_CONNECTED) {
-    mylcd.clear();
-    mylcd.setCursor(0, 0); mylcd.print("WiFi dropped!");
-    mylcd.setCursor(0, 1); mylcd.print("Retrying WiFi");
-    
-    WiFi.disconnect();
-    if (connectWiFi(15)) {
-      displayBootIpAddress();
-      updateLCD();
-    } else {
-      handleWiFiFailure();
-      return; 
-    }
-  }
-
-  if (!offlineMode) {
-    if (!client.connected()) {
-      handleMqttFailure();
-      if (isConfigMode) return;
-      if (!client.connected()) return;
-    } else {
-      client.loop(); 
-      
-      // Staggered MQTT Sync - Published without the 'true' retained flag
-      if (mqttSyncPending && (millis() - lastMqttSyncTime > 150)) {
-        lastMqttSyncTime = millis();
+  if (!offlineMode && !isConfigMode) {
+    // 1. Self-healing WiFi (completely non-blocking)
+    if (WiFi.status() != WL_CONNECTED) {
+      if (millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL) {
+        lastWifiRetry = millis();
+        Serial.println("Retrying WiFi in background...");
+        WiFi.disconnect();
+        WiFi.begin(wifi_ssid, wifi_pass);
+        WiFi.setSleep(WIFI_PS_NONE);
+      }
+    } 
+    // 2. Self-healing MQTT (only runs once WiFi is back)
+    else {
+      if (!client.connected()) {
+        if (millis() - lastMqttRetry >= MQTT_RETRY_INTERVAL) {
+          lastMqttRetry = millis();
+          Serial.println("Retrying MQTT in background...");
+          reconnect();
+        }
+      } else {
+        client.loop(); 
+        
         // Staggered MQTT Sync - Published WITH the 'true' retained flag
-        switch(mqttSyncStep) {
-          case 0: client.publish(control1, ledIsOn ? "1" : "0", true); break;
-          case 1: client.publish(control2, doorIsOpen ? "1" : "0", true); break;
-          case 2: client.publish(control3, windowIsOpen ? "1" : "0", true); break;
-          case 3: client.publish(control4, "0", true); break; // Buzzer
-          case 4: client.publish(control5, fanIsOn ? "1" : "0", true); break;
-          case 5: client.publish(LEDcolorStrip, String(currentLedMode).c_str(), true); break;
+        if (mqttSyncPending && (millis() - lastMqttSyncTime > 150)) {
+          lastMqttSyncTime = millis();
+          switch(mqttSyncStep) {
+            case 0: client.publish(control1, ledIsOn ? "1" : "0", true); break;
+            case 1: client.publish(control2, doorIsOpen ? "1" : "0", true); break;
+            case 2: client.publish(control3, windowIsOpen ? "1" : "0", true); break;
+            case 3: client.publish(control4, "0", true); break; // Buzzer
+            case 4: client.publish(control5, fanIsOn ? "1" : "0", true); break;
+            case 5: client.publish(LEDcolorStrip, String(currentLedMode).c_str(), true); break;
 #ifdef motionPin
-          case 6: client.publish(client_motion, String(digitalRead(motionPin)).c_str(), true); break;
+            case 6: client.publish(client_motion, String(digitalRead(motionPin)).c_str(), true); break;
 #endif
 #ifdef gasPin
-          case 7: client.publish(client_gas, String(digitalRead(gasPin)).c_str(), true); break;
+            case 7: client.publish(client_gas, String(digitalRead(gasPin)).c_str(), true); break;
 #endif
 #ifdef pushbutton1Pin
-          case 8: client.publish(client_pushbutton1, String(digitalRead(pushbutton1Pin)).c_str(), true); break;
+            case 8: client.publish(client_pushbutton1, String(digitalRead(pushbutton1Pin)).c_str(), true); break;
 #endif
 #ifdef pushbutton2Pin
-          case 9: client.publish(client_pushbutton2, String(digitalRead(pushbutton2Pin)).c_str(), true); break;
+            case 9: client.publish(client_pushbutton2, String(digitalRead(pushbutton2Pin)).c_str(), true); break;
 #endif
 #ifdef waterLevelPin
-          case 10: client.publish(client_water, String(analogRead(waterLevelPin)).c_str(), true); break;
+            case 10: client.publish(client_water, String(analogRead(waterLevelPin)).c_str(), true); break;
 #endif
 #ifdef soilHumidityPin
-          case 11: client.publish(client_soil, String(analogRead(soilHumidityPin)).c_str(), true); break;
+            case 11: client.publish(client_soil, String(analogRead(soilHumidityPin)).c_str(), true); break;
 #endif
 #ifdef touchPin
-          case 12: client.publish(client_touch, "65", true); break;
+            case 12: client.publish(client_touch, "65", true); break;
 #endif
-        }
+          }
 
-        mqttSyncStep++;
-        if (mqttSyncStep > 13) mqttSyncPending = false;
+          mqttSyncStep++;
+          if (mqttSyncStep > 13) mqttSyncPending = false;
+        }
       }
     }
   }
@@ -1401,135 +1406,6 @@ bool connectWiFi(int timeoutSec) {
   return WiFi.status() == WL_CONNECTED;
 }
 
-void handleWiFiFailure() {
-#if defined(pushbutton1Pin) && defined(pushbutton2Pin)
-  const unsigned long promptTimeout = 30000;
-  while (true) {
-    mylcd.clear(); 
-    mylcd.setCursor(0, 0); mylcd.print("WiFi Failed!");
-    mylcd.setCursor(0, 1); mylcd.print("1:Retry 2:Config");
-
-    unsigned long promptStarted = millis();
-    while (true) {
-      if (digitalRead(pushbutton1Pin) == LOW) {
-        delay(200); 
-        mylcd.clear(); 
-        mylcd.setCursor(0, 0); mylcd.print("Retrying WiFi...");
-        
-        if (connectWiFi(15)) {
-           mylcd.clear(); 
-           mylcd.setCursor(0, 0); mylcd.print("Reconnected!");
-           delay(1000);
-           return; // Break out of failure loop and return to normal operation
-        } else {
-           break; // Break inner loop to redraw the "WiFi Failed!" prompt
-        }
-      }
-
-      if (digitalRead(pushbutton2Pin) == LOW) {
-        delay(200); 
-        mylcd.clear(); 
-        mylcd.setCursor(0, 0); mylcd.print("WiFi config mode");
-        isConfigMode = true;
-        offlineMode = false;
-        startConfigMode();
-        return; 
-      }
-
-      if (millis() - promptStarted >= promptTimeout) {
-        mylcd.clear();
-        mylcd.setCursor(0, 0); mylcd.print("No input,");
-        mylcd.setCursor(0, 1); mylcd.print("retrying WiFi");
-        delay(1000);
-
-        mylcd.clear();
-        mylcd.setCursor(0, 0); mylcd.print("WiFi retrying");
-        mylcd.setCursor(0, 1); mylcd.print("for 30 seconds");
-        if (connectWiFi(30)) {
-          mylcd.clear();
-          mylcd.setCursor(0, 0); mylcd.print("WiFi connected");
-          delay(1000);
-          updateLCD();
-          return;
-        }
-        break;
-      }
-      delay(50);
-    }
-  }
-#else
-  offlineMode = true; WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
-#endif
-}
-
-void handleMqttFailure() {
-#if defined(pushbutton1Pin) && defined(pushbutton2Pin)
-  while (!client.connected()) {
-    mylcd.clear();
-    mylcd.setCursor(0, 0); mylcd.print("MQTT failed");
-    mylcd.setCursor(0, 1); mylcd.print("1:Retry 2:Config");
-
-    unsigned long promptStarted = millis();
-    while (!client.connected()) {
-      if (digitalRead(pushbutton1Pin) == LOW) {
-        delay(200);
-        mylcd.clear();
-        mylcd.setCursor(0, 0); mylcd.print("Retrying MQTT");
-        mylcd.setCursor(0, 1); mylcd.print("connection...");
-        reconnect();
-        if (client.connected()) {
-          mylcd.clear();
-          mylcd.setCursor(0, 0); mylcd.print("MQTT Connected!");
-          delay(1000);
-          updateLCD();
-          return;
-        }
-        break;
-      }
-
-      if (digitalRead(pushbutton2Pin) == LOW) {
-        delay(200);
-        mylcd.clear();
-        mylcd.setCursor(0, 0); mylcd.print("MQTT config mode");
-        isConfigMode = true;
-        offlineMode = false;
-        startConfigMode();
-        return;
-      }
-
-      if (millis() - promptStarted >= 30000) {
-        mylcd.clear();
-        mylcd.setCursor(0, 0); mylcd.print("No input");
-        mylcd.setCursor(0, 1); mylcd.print("auto retrying......");
-        delay(1000);
-
-        mylcd.clear();
-        mylcd.setCursor(0, 0); mylcd.print("Retrying MQTT");
-        mylcd.setCursor(0, 1); mylcd.print("connection......");
-        unsigned long retryStarted = millis();
-        while (!client.connected() && millis() - retryStarted < 30000) {
-          reconnect();
-          if (!client.connected()) delay(500);
-        }
-        if (client.connected()) {
-          mylcd.clear();
-          mylcd.setCursor(0, 0); mylcd.print("MQTT connected");
-          delay(1000);
-          updateLCD();
-          return;
-        }
-        break;
-      }
-      delay(50);
-    }
-  }
-#else
-  offlineMode = true;
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-#endif
-}
-
 void reconnect() { 
   // Make Client ID unique across all neighborhoods to prevent broker kick-loops
   String clientId = "N" + String(neighborhood) + "_home" + String(homeNumber);
@@ -1544,12 +1420,11 @@ void reconnect() {
   }
 }
 
-
 void onClientConnect(WiFiEvent_t event, WiFiEventInfo_t info) { }
 
 void count() { 
   value++; 
-  if (!offlineMode) {
+  if (!offlineMode && client.connected()) {
     client.publish(client_count, String(value).c_str()); 
   }
 }
