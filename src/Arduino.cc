@@ -167,6 +167,7 @@ void handleMqttFailure();
 void reconnect();
 void count();
 void updateLCD();
+void displayBootIpAddress();
 void startConfigMode();
 void onClientConnect(WiFiEvent_t event, WiFiEventInfo_t info);
 void callback(char* topic, byte* message, unsigned int length);
@@ -431,6 +432,7 @@ void setup() {
   if ((!reset || isConfigMode) && !offlineMode) {
     isConfigMode = true;
     startConfigMode();
+    displayBootIpAddress();
     return; 
   }
 
@@ -450,9 +452,7 @@ void setup() {
       handleWiFiFailure();
     } else {
       WiFi.setSleep(WIFI_PS_NONE);
-      mylcd.clear();
-      mylcd.setCursor(0, 0); mylcd.print("WiFi connected!");
-      delay(1000);
+      displayBootIpAddress();
     }
   }
 
@@ -556,9 +556,7 @@ void loop() {
     
     WiFi.disconnect();
     if (connectWiFi(15)) {
-      mylcd.clear();
-      mylcd.setCursor(0, 0); mylcd.print("Reconnected!");
-      delay(1000);
+      displayBootIpAddress();
       updateLCD();
     } else {
       handleWiFiFailure();
@@ -920,6 +918,26 @@ void executeAction(String target, String mode, String extra) {
     if (wantStrip) applyCustomColors(extra); else stripOff();
     stripIsOn = wantStrip;
   }
+}
+
+void displayBootIpAddress() {
+  IPAddress ip;
+  if (WiFi.getMode() & WIFI_AP) {
+    ip = WiFi.softAPIP();
+  } else {
+    ip = WiFi.localIP();
+  }
+
+  String ipText = ip.toString();
+  Serial.print("ESP32 IP address: ");
+  Serial.println(ipText);
+
+  mylcd.clear();
+  mylcd.setCursor(0, 0);
+  mylcd.print("IP Address:");
+  mylcd.setCursor(0, 1);
+  mylcd.print(ipText.substring(0, 16));
+  delay(2000);
 }
 
 void updateLCD() {
