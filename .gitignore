@@ -1,2 +1,5 @@
 ObjectDetection/.venv/
 *.pt
+.pio
+.vscode
+/.extdeps
